@@ -1,0 +1,48 @@
+{
+  "description": "纯虚构练习数据。ID 用于测试追溯，所有数字均非真实行业数据。expected 只供测试断言使用。",
+  "query": "请根据给定资料，分析甲地区 2024 年与 2025 年的充电桩建设情况，区分公共桩和私人桩，缺少依据时明确说明。",
+  "allowed_kb": "A",
+  "sections": [
+    {"id": "s1", "title": "统计范围和计量单位", "initial_ids": ["L1"]},
+    {"id": "s2", "title": "2024 年公共桩基数", "initial_ids": ["W1", "W2"]},
+    {"id": "s3", "title": "2025 年公共桩规模", "initial_ids": ["W3", "W4", "X1"]},
+    {"id": "s4", "title": "私人桩数量变化", "initial_ids": ["L2"]},
+    {"id": "s5", "title": "公共桩与私人桩合计", "initial_ids": ["W1", "W3", "W4", "L2"]},
+    {"id": "s6", "title": "证据缺口与分区数据", "initial_ids": ["L3"]}
+  ],
+  "initial": [
+    {"id": "L1", "kind": "local", "kb_id": "A", "doc_id": "scope", "chunk": 0, "date": "2025-12-31", "text": "甲地区年末在用充电桩分公共和私人两类，分类互斥且覆盖全部。单位为台，数据代表年末存量。"},
+    {"id": "W1", "kind": "web", "url": "https://source.example/2024", "date": "2025-01-08", "text": "甲地区统计简报公布 2024 年末在用公共充电桩 1000 台。"},
+    {"id": "W2", "kind": "web", "url": "https://media.example/copy", "reprint_of": "W1", "date": "2025-01-09", "text": "转载甲地区统计简报，2024 年末在用公共充电桩 1000 台。"},
+    {"id": "W3", "kind": "web", "url": "https://source.example/2025-a", "date": "2026-01-05", "text": "甲地区快报甲称，2025 年末在用公共充电桩 1200 台。"},
+    {"id": "W4", "kind": "web", "url": "https://other.example/2025-b", "date": "2026-01-05", "text": "甲地区快报乙称，2025 年末在用公共充电桩 1250 台。"},
+    {"id": "L2", "kind": "local", "kb_id": "A", "doc_id": "private", "chunk": 0, "date": "2026-01-06", "text": "甲地区在用私人充电桩在 2024 年末为 2000 台，2025 年末为 2300 台。"},
+    {"id": "L3", "kind": "local", "kb_id": "A", "doc_id": "scope", "chunk": 1, "date": "2026-01-06", "text": "目前仅提供甲地区汇总结果，无各区分项数据。"},
+    {"id": "X1", "kind": "local", "kb_id": "B", "doc_id": "distractor", "chunk": 0, "date": "2026-01-07", "text": "乙地区 2025 年末在用公共充电桩 9000 台。"}
+  ],
+  "supplement": [
+    {"id": "W5", "kind": "web", "url": "https://source.example/final", "date": "2026-02-01", "text": "甲地区年度终审公告确认 2025 年末在用公共充电桩 1200 台。快报乙的 1250 台误计了 50 台已退役设备，以本公告为准。"}
+  ],
+  "faults": {
+    "max_concurrent_sections": 3,
+    "normal_delay_ms": 100,
+    "section_timeout_ms": 500,
+    "attempts": {"s2": ["timeout", "timeout"], "s5": ["temporary_error", "success"]},
+    "default_result": "success",
+    "note": "仅 D17 故障场景启用。每章至多尝试两次，timeout 模拟等待超过 500 毫秒。"
+  },
+  "expected": {
+    "scheduled_sections": 6,
+    "excluded_ids": ["X1"],
+    "same_origin": [["W1", "W2"]],
+    "conflict_before_supplement": ["W3", "W4"],
+    "resolution_source": "W5",
+    "unavailable": "分区明细",
+    "after_supplement": {
+      "public_2024": 1000, "public_2025": 1200, "public_growth_percent": 20,
+      "private_2024": 2000, "private_2025": 2300, "private_growth_percent": 15,
+      "total_2024": 3000, "total_2025": 3500, "total_growth_percent_rounded": 16.67
+    },
+    "fault_run": {"failed_sections": ["s2"], "successful_sections": 5, "total_attempts": 8}
+  }
+}

@@ -1,0 +1,146 @@
+"""
+SQLAlchemy 2.0 数据库引擎、连接池管理与隔离库自举
+
+解决原项目痛点：
+1. 不再在模块 import 顶层直接连接数据库与建表，防止中间件未就绪或单元测试时直接崩溃；
+2. 显式配置高并发连接池参数 (pool_size / max_overflow / pool_pre_ping / pool_recycle)；
+3. 自动检测并按需创建独立数据库 `industry_assistant_rebuild` 及 `uuid-ossp` 扩展，安全隔离原项目数据；
+4. 原生兼容 SQLite URL，让本地单元测试无需外部数据库也能毫秒级运行。
+"""
+
+import logging
+import re
+import time
+from typing import Generator, Optional, Tuple
+
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from app.core.config import Settings, get_settings
+
+logger = logging.getLogger("app.database")
+
+
+class Base(DeclarativeBase):
+    """SQLAlchemy 2.0 声明式 ORM 基类"""
+
+
+_engine: Optional[Engine] = None
+_session_factory: Optional[sessionmaker[Session]] = None
+
+
+def build_engine(settings: Optional[Settings] = None) -> Engine:
+    """根据配置构建 SQLAlchemy Engine"""
+    cfg = settings or get_settings()
+    url = cfg.sqlalchemy_database_url
+
+    if url.startswith("sqlite"):
+        return create_engine(
+            url,
+            connect_args={"check_same_thread": False},
+        )
+
+    return create_engine(
+        url,
+        pool_size=cfg.db_pool_size,
+        max_overflow=cfg.db_max_overflow,
+        pool_pre_ping=True,
+        pool_recycle=cfg.db_pool_recycle,
+        connect_args={"connect_timeout": cfg.db_connect_timeout},
+    )
+
+
+def get_engine() -> Engine:
+    """懒加载获取全局数据库引擎"""
+    global _engine
+    if _engine is None:
+        _engine = build_engine()
+    return _engine
+
+
+def get_session_factory() -> sessionmaker[Session]:
+    """懒加载获取 Session 工厂"""
+    global _session_factory
+    if _session_factory is None:
+        _session_factory = sessionmaker(
+            bind=get_engine(),
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+    return _session_factory
+
+
+def reset_db_engine(custom_engine: Optional[Engine] = None) -> None:
+    """重置或替换全局引擎（供测试注入内存库或生命周期关闭使用）"""
+    global _engine, _session_factory
+    if _engine is not None and custom_engine is None:
+        _engine.dispose()
+    _engine = custom_engine
+    _session_factory = (
+        sessionmaker(bind=custom_engine, autocommit=False, autoflush=False, expire_on_commit=False)
+        if custom_engine is not None
+        else None
+    )
+
+
+def ensure_isolated_database_exists(settings: Optional[Settings] = None) -> bool:
+    """
+    若使用的是 PostgreSQL，自动检查目标隔离库（如 industry_assistant_rebuild）是否存在，
+    不存在则连接默认维护库自动创建，并开启 uuid-ossp 扩展。
+    """
+    cfg = settings or get_settings()
+    if cfg.sqlalchemy_database_url.startswith("sqlite"):
+        return True
+
+    db_name = cfg.postgres_db
+    if not re.fullmatch(r"[A-Za-z0-9_]+", db_name):
+        raise ValueError(f"非法的数据库名称: {db_name}")
+
+    admin_engine = create_engine(
+        cfg.sqlalchemy_admin_url,
+        isolation_level="AUTOCOMMIT",
+        connect_args={"connect_timeout": cfg.db_connect_timeout},
+    )
+    try:
+        with admin_engine.connect() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                {"name": db_name},
+            ).scalar()
+            if not exists:
+                logger.info("检测到隔离数据库 [%s] 不存在，正在自动创建...", db_name)
+                conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+                logger.info("隔离数据库 [%s] 创建成功", db_name)
+    finally:
+        admin_engine.dispose()
+
+    # 确保目标库已启用 uuid-ossp 扩展并初始化已注册的 ORM 表
+    target_engine = get_engine()
+    with target_engine.begin() as conn:
+        conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
+    Base.metadata.create_all(bind=target_engine)
+    return True
+
+
+def check_db_health() -> Tuple[bool, float, str]:
+    """探测数据库连通性与响应延迟 (ok, latency_ms, message)"""
+    start = time.perf_counter()
+    try:
+        with get_engine().connect() as conn:
+            conn.execute(text("SELECT 1"))
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return True, latency_ms, "connected"
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return False, latency_ms, str(exc)
+
+
+def get_db() -> Generator[Session, None, None]:
+    """FastAPI 路由层数据库会话依赖注入"""
+    session_local = get_session_factory()
+    db = session_local()
+    try:
+        yield db
+    finally:
+        db.close()
