@@ -20,6 +20,10 @@ from app.core.database import check_db_health, ensure_isolated_database_exists, 
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import RequestTraceMiddleware, setup_logging
 from app.core.redis_client import get_redis_cache
+from app.routers.attachment_router import router as attachment_router
+from app.routers.auth_router import router as auth_router
+from app.routers.memory_router import router as memory_router
+from app.routers.session_router import router as session_router
 
 logger = logging.getLogger("app.main")
 
@@ -74,6 +78,12 @@ def create_app() -> FastAPI:
 
     # 全局统一异常处理器
     register_exception_handlers(application)
+
+    # ==================== 挂载业务路由 ====================
+    application.include_router(auth_router)
+    application.include_router(session_router)
+    application.include_router(attachment_router)
+    application.include_router(memory_router)
 
     # ==================== 基础健康检查端点 ====================
     @application.get("/health", tags=["System"])

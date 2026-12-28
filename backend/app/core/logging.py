@@ -17,15 +17,15 @@ from typing import Callable
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-# 协程安全的上下文变量：在异步并发下每个请求拥有独立的 request_id
+# 协程安全的上下文变量：在异步并发下每个请求拥有独立的 request_id，保存当前请求的唯一标识，实现请求上下文隔离
 request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
 
-
+#获取当前请求的唯一标识
 def get_request_id() -> str:
     """获取当前请求上下文的 Request ID"""
     return request_id_ctx.get()
 
-
+#自动为日志注入 request_id
 class RequestContextFilter(logging.Filter):
     """为每条日志记录自动注入 request_id 字段"""
 
@@ -33,7 +33,7 @@ class RequestContextFilter(logging.Filter):
         record.request_id = get_request_id()
         return True
 
-
+#第三阶段：初始化全局日志系统，通常在 FastAPI 应用启动时执行一次，用于统一整个应用的日志配置。
 def setup_logging(level: str = "INFO") -> None:
     """初始化全局统一日志格式"""
     numeric_level = getattr(logging, level.upper(), logging.INFO)
@@ -44,7 +44,7 @@ def setup_logging(level: str = "INFO") -> None:
     if any(getattr(h, "_is_rebuild_handler", False) for h in root_logger.handlers):
         return
 
-    handler = logging.StreamHandler(sys.stdout)
+    handler = logging.StreamHandler(sys.stdout)# 创建日志处理器
     handler._is_rebuild_handler = True  # type: ignore[attr-defined]
     handler.addFilter(RequestContextFilter())
     formatter = logging.Formatter(
@@ -67,7 +67,13 @@ class RequestTraceMiddleware:
         self.app = app
         self.logger = logging.getLogger("app.access")
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def __call__(self, 
+        scope: Scope, #	保存请求的基本信息，例如路径、请求方法、请求头
+        receive: Receive, #异步接收客户端发送的消息
+        send: Send #异步向服务器发送响应消息，由服务器传给客户端
+        ) -> None:
+        #ASGI 不仅支持 HTTP，还支持 WebSocket 和 Lifespan 等协议类型。
+        #当前中间件只负责 HTTP 请求，因此其他类型直接交给下游应用处理。
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return

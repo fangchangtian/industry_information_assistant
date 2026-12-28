@@ -21,7 +21,8 @@ logger = logging.getLogger("app.redis")
 
 class RedisCache:
     """带命名空间隔离与高可用降级的 Redis 工具类"""
-
+    
+    #第一阶段：初始化 Redis 客户端
     def __init__(self, settings: Optional[Settings] = None, client: Optional[redis.Redis] = None) -> None:
         cfg = settings or get_settings()
         self.prefix = cfg.redis_key_prefix
@@ -29,38 +30,43 @@ class RedisCache:
             self._client = client
         else:
             pool = redis.ConnectionPool(
-                host=cfg.redis_host,
-                port=cfg.redis_port,
-                password=cfg.redis_password or None,
-                db=cfg.redis_db,
-                decode_responses=True,
-                max_connections=30,
-                socket_connect_timeout=cfg.redis_socket_timeout,
-                socket_timeout=cfg.redis_socket_timeout,
+                host=cfg.redis_host, #Redis 服务器地址
+                port=cfg.redis_port, #Redis 服务端口
+                password=cfg.redis_password or None, #Redis 认证密码
+                db=cfg.redis_db, #使用的逻辑数据库编号
+                decode_responses=True, #自动将响应字节转换为字符串
+                max_connections=30, #连接池最大连接数量
+                socket_connect_timeout=cfg.redis_socket_timeout,#建立连接的超时时间
+                socket_timeout=cfg.redis_socket_timeout,#建立连接的超时时间
             )
             self._client = redis.Redis(connection_pool=pool)
 
+    #第二阶段：命名空间隔离
+    #责为所有 Redis Key 添加统一前缀，避免不同项目之间发生键名冲突
     def format_key(self, key: str) -> str:
         """统一拼接隔离前缀（幂等保护：已带前缀则不重复拼接）"""
-        if self.prefix and not key.startswith(self.prefix):
+        if self.prefix and not key.startswith(self.prefix): #防止重复添加前缀
             return f"{self.prefix}{key}"
         return key
-
+    #. get() —— 读取缓存
     def get(self, key: str) -> Optional[Any]:
         """读取 JSON 缓存，异常时降级返回 None"""
-        full_key = self.format_key(key)
+        full_key = self.format_key(key)#完善前缀
         try:
             raw = self._client.get(full_key)
-            return json.loads(raw) if raw is not None else None
+            #将 JSON 字符串转换为 Python 字典，方便业务代码直接使用
+            return json.loads(raw) if raw is not None else None 
         except Exception as exc:
+            #对于普通缓存业务，上层可以将其视为缓存未命中，继续从数据库获取数据。
             logger.warning("Redis GET 降级 (key=%s): %s", full_key, exc)
             return None
 
+    #set() —— 写入缓存
     def set(self, key: str, value: Any, expire: int = 3600) -> bool:
         """写入 JSON 缓存，默认 TTL 1 小时"""
         full_key = self.format_key(key)
         try:
-            payload = json.dumps(value, ensure_ascii=False)
+            payload = json.dumps(value, ensure_ascii=False) #将 Python 对象序列化为 JSON 字符串
             self._client.setex(full_key, expire, payload)
             return True
         except Exception as exc:

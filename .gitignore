@@ -43,8 +43,9 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 
-# Logs & Databases
+# Logs, Databases & Runtime Uploads
 *.log
 logs/
 *.sqlite3
 *.db
+backend/storage/

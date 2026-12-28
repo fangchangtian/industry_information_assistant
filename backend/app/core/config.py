@@ -84,9 +84,13 @@ class Settings(BaseSettings):
     dashscope_api_key: str = ""
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     default_llm_model: str = "qwen-plus"
-    reasoning_llm_model: str = "deepseek-v3"
+    reasoning_llm_model: str = "deepseek-v4"
     embedding_model: str = "text-embedding-v3"
     embedding_dim: int = 1024
+
+    # ---- 文件存储与上传安全限制 ----
+    upload_dir: str = str(BACKEND_ROOT / "storage" / "attachments")
+    max_upload_size_mb: int = 20
 
     # ---- 搜索与外部工具 ----
     bocha_api_key: str = ""
