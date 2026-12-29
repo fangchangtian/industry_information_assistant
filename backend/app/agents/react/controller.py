@@ -262,7 +262,7 @@ class ReActChatController:
             ).strip()
             sections.append(
                 f"### 已结合上传附件（{', '.join(assembled_ctx.attachment_filenames)}）\n"
-                f"{att_preview[:600]}\n"
+                f"{att_preview[:1500]}\n"
             )
 
         for res in results:
@@ -376,6 +376,9 @@ class ReActChatController:
             return format_sse("message", {"role": "assistant", "content": text, "thinking": False})
 
         try:
+            if assembled_ctx.attachment_notices:
+                yield emit_thinking("[附件上下文] " + "；".join(assembled_ctx.attachment_notices) + "\n")
+
             client = self._get_async_llm_client()
             if client is not None:
                 async for frame in self._run_online_react(

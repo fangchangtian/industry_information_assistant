@@ -19,7 +19,9 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger("app.agents.tools")
 
+#“宏观工作流用 LangGraph 管状态与跳转，微观工具箱与 LLM 调用用纯 Python + 原生 OpenAI 协议自建底座”
 
+#只在服务端内存内部流转，不需要转成 JSON 发给前端或大模型
 @dataclass
 class ToolContext:
     """单次工具调用的运行时上下文（由路由层或 Agent 控制器注入）"""
@@ -28,9 +30,10 @@ class ToolContext:
     db: Optional[Session] = None
     kb_ids: Optional[List[str]] = None
     session_id: Optional[str] = None
-    extra: Dict[str, Any] = field(default_factory=dict)
+    extra: Dict[str, Any] = field(default_factory=dict) #可能放任意运行时对象，不可序列化
 
-
+#Pydantic 默认会尝试为所有字段构建校验器和 JSON Schema
+#需要转成 JSON 发给前端或大模型
 class ToolResult(BaseModel):
     """统一工具执行输出信封"""
 
@@ -43,7 +46,8 @@ class ToolResult(BaseModel):
     latency_ms: float = 0.0
     cached: bool = False
 
-
+#禁止直接实例化基类本身
+#强制所有子类必须实现指定方法
 class BaseTool(ABC):
     """Agent 工具抽象基类"""
 
@@ -96,8 +100,10 @@ class ToolRegistry:
             return [tool.to_openai_tool() for tool in self._tools.values()]
         return [self._tools[n].to_openai_tool() for n in names if n in self._tools]
 
+    #所有工具执行的统一安全调度入口（相当于工具层的“网关/中间件”）。
+    #拿到大模型输出的工具名和参数后，不会直接调用具体工具的 tool.execute()，而是统一调 await registry.invoke(name, params, ctx)
     async def invoke(
-        self,
+        self,#self 指的就是当前调用 invoke 方法的那个 ToolRegistry（工具注册中心）实例对象本身。
         name: str,
         params: Optional[Dict[str, Any]],
         ctx: ToolContext,

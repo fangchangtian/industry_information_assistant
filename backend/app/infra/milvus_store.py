@@ -33,6 +33,11 @@ class MilvusVectorStore:
     def collection_name(self) -> str:
         return f"{self.settings.milvus_collection_prefix}knowledge_chunks"
 
+    @property
+    def attachment_collection_name(self) -> str:
+        """会话级临时附件专用向量集合（与正式知识库物理隔离，杜绝跨源串库污染）"""
+        return f"{self.settings.milvus_collection_prefix}attachment_chunks"
+
     def _connect(self) -> None:
         from pymilvus import connections
 
@@ -187,6 +192,151 @@ class MilvusVectorStore:
             return True
         except Exception as exc:
             logger.warning("清理知识库 Milvus 向量跳过 (kb_id=%s): %s", kb_id, exc)
+            return False
+
+    # ==================== 会话级临时附件向量存储 (隔离集合) ====================
+
+    def _ensure_attachment_collection(self):
+        from pymilvus import Collection, CollectionSchema, DataType, FieldSchema, utility
+
+        self._connect()
+        if utility.has_collection(self.attachment_collection_name):
+            col = Collection(self.attachment_collection_name)
+            col.load()
+            return col
+
+        fields = [
+            FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=64),
+            FieldSchema(name="user_id", dtype=DataType.VARCHAR, max_length=64),
+            FieldSchema(name="session_id", dtype=DataType.VARCHAR, max_length=64),
+            FieldSchema(name="attachment_id", dtype=DataType.VARCHAR, max_length=64),
+            FieldSchema(name="filename", dtype=DataType.VARCHAR, max_length=512),
+            FieldSchema(name="chunk_index", dtype=DataType.INT64),
+            FieldSchema(name="content", dtype=DataType.VARCHAR, max_length=65535),
+            FieldSchema(name="vector", dtype=DataType.FLOAT_VECTOR, dim=self.settings.embedding_dim),
+        ]
+        schema = CollectionSchema(fields=fields, description="Session-scoped temporary attachment chunks")
+        col = Collection(name=self.attachment_collection_name, schema=schema)
+        col.create_index(
+            field_name="vector",
+            index_params={
+                "metric_type": "COSINE",
+                "index_type": "IVF_FLAT",
+                "params": {"nlist": 128},
+            },
+        )
+        col.load()
+        logger.info("已自动创建并加载临时附件向量集合: %s", self.attachment_collection_name)
+        return col
+
+    def insert_attachment_chunks(self, records: List[Dict[str, Any]]) -> int:
+        """
+        批量写入会话级临时附件切片向量。
+        每条 record 需包含: id, user_id, session_id, attachment_id, filename, chunk_index, content, vector
+        """
+        if not records:
+            return 0
+        try:
+            col = self._ensure_attachment_collection()
+            data = [
+                [_validate_uuid_str(r["id"]) for r in records],
+                [_validate_uuid_str(r["user_id"]) for r in records],
+                [_validate_uuid_str(r["session_id"]) for r in records],
+                [_validate_uuid_str(r["attachment_id"]) for r in records],
+                [str(r["filename"])[:512] for r in records],
+                [int(r["chunk_index"]) for r in records],
+                [str(r["content"])[:65535] for r in records],
+                [r["vector"] for r in records],
+            ]
+            col.insert(data)
+            col.flush()
+            return len(records)
+        except Exception as exc:
+            logger.warning("Milvus 写入临时附件切片向量跳过（切片已持久化至 PG）: %s", exc)
+            return 0
+
+    def search_attachment_chunks(
+        self,
+        user_id: str | uuid.UUID,
+        query_vector: List[float],
+        attachment_ids: List[str | uuid.UUID],
+        top_k: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """按租户与指定附件 ID 白名单执行向量相似度检索"""
+        if not attachment_ids:
+            return []
+        try:
+            from pymilvus import Collection, utility
+
+            self._connect()
+            if not utility.has_collection(self.attachment_collection_name):
+                return []
+
+            safe_user = _validate_uuid_str(user_id)
+            quoted_atts = ", ".join(f'"{_validate_uuid_str(aid)}"' for aid in attachment_ids)
+            expr = f'user_id == "{safe_user}" and attachment_id in [{quoted_atts}]'
+
+            col = Collection(self.attachment_collection_name)
+            col.load()
+
+            results = col.search(
+                data=[query_vector],
+                anns_field="vector",
+                param={"metric_type": "COSINE", "params": {"nprobe": 16}},
+                limit=top_k,
+                expr=expr,
+                output_fields=["id", "session_id", "attachment_id", "filename", "chunk_index", "content"],
+            )
+
+            hits_out: List[Dict[str, Any]] = []
+            for hits in results:
+                for hit in hits:
+                    hits_out.append(
+                        {
+                            "chunk_id": str(hit.entity.get("id")),
+                            "session_id": str(hit.entity.get("session_id")),
+                            "attachment_id": str(hit.entity.get("attachment_id")),
+                            "filename": str(hit.entity.get("filename")),
+                            "chunk_index": int(hit.entity.get("chunk_index", 0)),
+                            "content": str(hit.entity.get("content", "")),
+                            "score": float(hit.score),
+                        }
+                    )
+            return hits_out
+        except Exception as exc:
+            logger.warning("临时附件 Milvus 向量检索不可用，自动降级至 BM25 词法路: %s", exc)
+            return []
+
+    def delete_by_attachment_id(self, attachment_id: str | uuid.UUID) -> bool:
+        """按附件 UUID 清理临时附件向量切片"""
+        try:
+            from pymilvus import Collection, utility
+
+            self._connect()
+            if not utility.has_collection(self.attachment_collection_name):
+                return True
+            safe_att = _validate_uuid_str(attachment_id)
+            col = Collection(self.attachment_collection_name)
+            col.delete(f'attachment_id == "{safe_att}"')
+            return True
+        except Exception as exc:
+            logger.warning("清理附件 Milvus 向量跳过 (attachment_id=%s): %s", attachment_id, exc)
+            return False
+
+    def delete_attachments_by_session_id(self, session_id: str | uuid.UUID) -> bool:
+        """按会话 UUID 批量清理该会话下全部临时附件向量切片"""
+        try:
+            from pymilvus import Collection, utility
+
+            self._connect()
+            if not utility.has_collection(self.attachment_collection_name):
+                return True
+            safe_sess = _validate_uuid_str(session_id)
+            col = Collection(self.attachment_collection_name)
+            col.delete(f'session_id == "{safe_sess}"')
+            return True
+        except Exception as exc:
+            logger.warning("清理会话附件 Milvus 向量跳过 (session_id=%s): %s", session_id, exc)
             return False
 
     def check_health(self) -> Tuple[bool, float, str]:

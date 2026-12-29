@@ -15,6 +15,10 @@ from app.schemas.chat import (
     LegacySessionResponse,
 )
 from app.schemas.session import SessionCreate
+from app.services.attachment_rag_service import (
+    AttachmentRAGService,
+    get_attachment_rag_service,
+)
 from app.services.memory_service import MemoryService, get_memory_service
 from app.services.session_service import create_user_session
 
@@ -92,6 +96,7 @@ async def chat_completion_with_attachments(
     db: Session = Depends(get_db),
     redis_cache: RedisCache = Depends(get_redis_cache),
     memory_service: MemoryService = Depends(get_memory_service),
+    attachment_rag_service: AttachmentRAGService = Depends(get_attachment_rag_service),
     controller: ReActChatController = Depends(get_react_controller),
 ) -> StreamingResponse:
     """带附件上下文的 ReAct 流式智能对话接口（强制校验附件 `user_id` 归属防 IDOR 越权）"""
@@ -103,6 +108,7 @@ async def chat_completion_with_attachments(
         attachment_ids=request.attachment_ids,
         redis_cache=redis_cache,
         memory_service=memory_service,
+        attachment_rag_service=attachment_rag_service,
     )
     return StreamingResponse(
         controller.stream_chat(

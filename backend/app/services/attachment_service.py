@@ -14,17 +14,20 @@ from typing import Optional
 import uuid
 
 from fastapi import UploadFile
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import NotFoundException
-from app.models.chat import ChatAttachment
+from app.infra.embedding_client import EmbeddingService, get_embedding_service, is_usable_dashscope_key
+from app.infra.milvus_store import MilvusVectorStore, get_milvus_store
+from app.models.chat import ChatAttachment, ChatAttachmentChunk
 from app.schemas.attachment import AttachmentListResponse, AttachmentResponse
 from app.services.session_service import get_owned_session_or_404
 from app.utils.document_parser import extract_text_from_file
 from app.utils.file_utils import save_upload_file_stream
 from app.utils.identifiers import parse_uuid_or_400
+from app.utils.text_utils import estimate_token_count, split_text_semantically
 
 logger = logging.getLogger("app.attachment")
 
@@ -46,8 +49,15 @@ def to_attachment_response(att: ChatAttachment) -> AttachmentResponse:
 def process_attachment_task(
     attachment_id: uuid.UUID,
     session_factory: sessionmaker[Session],
+    settings: Optional[Settings] = None,
+    embedding_service: Optional[EmbeddingService] = None,
+    milvus_store: Optional[MilvusVectorStore] = None,
 ) -> None:
-    """后台任务：提取附件正文并更新状态为 completed / failed"""
+    """后台任务：提取附件全文、构建会话级语义切片索引（PG + 可选 Milvus 向量）并更新状态"""
+    cfg = settings or get_settings()
+    embed_svc = embedding_service or get_embedding_service()
+    vec_store = milvus_store or get_milvus_store()
+
     with session_factory() as db:
         att = db.get(ChatAttachment, attachment_id)
         if att is None:
@@ -59,6 +69,50 @@ def process_attachment_task(
         try:
             extracted = extract_text_from_file(att.file_path, att.filename)
             att.content_text = extracted
+
+            # 幂等清理旧切片，重新按语义边界切分持久化至 PG（支撑双路混合检索与离线 BM25 兜底）
+            db.execute(delete(ChatAttachmentChunk).where(ChatAttachmentChunk.attachment_id == att.id))
+            text_chunks = split_text_semantically(
+                extracted,
+                chunk_size=cfg.rag_chunk_size,
+                chunk_overlap=cfg.rag_chunk_overlap,
+            )
+
+            chunk_rows: List[ChatAttachmentChunk] = []
+            if att.user_id is not None and text_chunks:
+                for idx, chunk_text in enumerate(text_chunks):
+                    row = ChatAttachmentChunk(
+                        id=uuid.uuid4(),
+                        attachment_id=att.id,
+                        session_id=att.session_id,
+                        user_id=att.user_id,
+                        chunk_index=idx,
+                        content=chunk_text,
+                        token_count=estimate_token_count(chunk_text),
+                    )
+                    db.add(row)
+                    chunk_rows.append(row)
+
+                # 对多切片长附件自动执行批量向量化并写入隔离的临时附件向量集合（不可用时优雅跳过）
+                if len(chunk_rows) > 1:
+                    vectors = embed_svc.embed_texts([c.content for c in chunk_rows])
+                    if vectors and len(vectors) == len(chunk_rows):
+                        milvus_records = [
+                            {
+                                "id": str(c.id),
+                                "user_id": str(c.user_id),
+                                "session_id": str(c.session_id),
+                                "attachment_id": str(c.attachment_id),
+                                "filename": att.filename,
+                                "chunk_index": c.chunk_index,
+                                "content": c.content,
+                                "vector": vec,
+                            }
+                            for c, vec in zip(chunk_rows, vectors)
+                        ]
+                        vec_store.insert_attachment_chunks(milvus_records)
+
+            att.chunk_count = len(chunk_rows)
             att.status = "completed"
             att.error_message = None
         except Exception as exc:
@@ -131,13 +185,25 @@ def list_session_attachments(
     )
 
 
-def delete_owned_attachment(db: Session, attachment_id: str, user_id: uuid.UUID) -> None:
-    """删除附件记录并同步移除磁盘文件"""
+def delete_owned_attachment(
+    db: Session,
+    attachment_id: str,
+    user_id: uuid.UUID,
+    milvus_store: Optional[MilvusVectorStore] = None,
+) -> None:
+    """删除附件记录（级联删除 PG 切片）并同步移除磁盘文件与临时 Milvus 向量"""
     att = get_owned_attachment_or_404(db, attachment_id, user_id)
     if att.file_path and os.path.exists(att.file_path):
         try:
             os.remove(att.file_path)
         except OSError:
             pass
+    target_att_id = att.id
+    had_multi_chunks = (att.chunk_count or 0) > 1
     db.delete(att)
     db.commit()
+
+    if milvus_store is not None or (
+        had_multi_chunks and is_usable_dashscope_key(get_settings().dashscope_api_key)
+    ):
+        (milvus_store or get_milvus_store()).delete_by_attachment_id(target_att_id)

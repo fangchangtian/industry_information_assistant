@@ -14,7 +14,10 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.exceptions import NotFoundException
+from app.infra.embedding_client import is_usable_dashscope_key
+from app.infra.milvus_store import MilvusVectorStore, get_milvus_store
 from app.infra.redis_client import RedisCache, get_redis_cache
 from app.models.base import utc_now
 from app.models.chat import ChatMessage, ChatSession
@@ -155,21 +158,31 @@ def delete_user_session(
     session_id: str,
     user_id: uuid.UUID,
     cache: Optional[RedisCache] = None,
+    milvus_store: Optional[MilvusVectorStore] = None,
 ) -> None:
-    """删除会话，同时清理磁盘上的附件文件与 Redis 短期记忆滑窗缓存"""
+    """删除会话，同时清理磁盘上的附件文件、临时附件 Milvus 向量与 Redis 短期记忆滑窗缓存"""
     session = get_owned_session_or_404(db, session_id, user_id)
 
-    # 先清理会话关联的磁盘物理附件文件
+    # 先清理会话关联的磁盘物理附件文件，并检查是否存在可能已写入向量的多切片附件
+    has_vector_candidates = False
     for att in session.attachments:
+        if (att.chunk_count or 0) > 1:
+            has_vector_candidates = True
         if att.file_path and os.path.exists(att.file_path):
             try:
                 os.remove(att.file_path)
             except OSError:
                 pass
 
-    session_key = str(session.id)
+    target_session_uuid = session.id
+    session_key = str(target_session_uuid)
     db.delete(session)
     db.commit()
+
+    if milvus_store is not None or (
+        has_vector_candidates and is_usable_dashscope_key(get_settings().dashscope_api_key)
+    ):
+        (milvus_store or get_milvus_store()).delete_attachments_by_session_id(target_session_uuid)
 
     redis_cache = cache or get_redis_cache()
     redis_cache.delete(f"session:recent:{session_key}")

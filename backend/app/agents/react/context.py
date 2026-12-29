@@ -1,12 +1,12 @@
 """
 多源对话上下文装配器 (Context Assembler)
 
-职责：
-在 SSE 流开始前的**短生命周期数据库会话**中，一次性完成：
-1. `session_id` 所有权校验（防水平越权 IDOR）与 Redis 短期滑窗历史读取；
-2. 自动剔除前端提前落库的重复末尾 user 问题，避免大模型 Prompt 看到两次相同提问；
-3. 按需注入当前用户的个性化长期记忆 (`[相关历史记忆]`)；
-4. `attachment_ids` 强制附加 `user_id` 归属过滤后拼接已完成解析的附件正文。
+职责（纯粹编排层，不承载底层检索算法细节）：
+在 SSE 流开始前的**短生命周期数据库会话**中，统一调度领域服务一次性完成：
+1. `session_service`：`session_id` 所有权校验（防水平越权 IDOR）、Redis 短期滑窗历史读取及末尾预落库重复问题去重；
+2. `memory_service`：按需注入当前用户的个性化长期记忆 (`[相关历史记忆]`)，异常时自动平滑降级；
+3. `attachment_rag_service`：按需执行会话级临时附件公平预算分配与双路混合 RAG 检索（短附件全文直通 / 长附件精准片段召回），
+   最终打包为脱离 ORM 连接的纯内存快照 `AssembledChatContext`。
 """
 
 from dataclasses import dataclass, field
@@ -14,18 +14,18 @@ import logging
 from typing import Dict, List, Optional
 import uuid
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.infra.redis_client import RedisCache, get_redis_cache
-from app.models.chat import ChatAttachment
+from app.services.attachment_rag_service import (
+    AttachmentContextResult,
+    AttachmentRAGService,
+    get_attachment_rag_service,
+)
 from app.services.memory_service import MemoryService, get_memory_service
 from app.services.session_service import get_owned_session_or_404, get_prompt_history
 
 logger = logging.getLogger("app.agents.react.context")
-
-MAX_SINGLE_ATTACHMENT_CHARS = 8000
-MAX_TOTAL_ATTACHMENT_CHARS = 20000
 
 
 @dataclass
@@ -37,65 +37,8 @@ class AssembledChatContext:
     memory_context: str = ""
     attachment_context: str = ""
     attachment_filenames: List[str] = field(default_factory=list)
+    attachment_notices: List[str] = field(default_factory=list)
     user_question_already_persisted: bool = False
-
-
-def _load_owned_attachments(
-    db: Session,
-    user_id: uuid.UUID,
-    attachment_ids: Optional[List[str]],
-) -> tuple[str, List[str]]:
-    """严格限定 `user_id` 读取已完成解析的附件正文，彻底杜绝越权读取他人附件"""
-    if not attachment_ids:
-        return "", []
-
-    parsed_uuids: List[uuid.UUID] = []
-    for raw_id in attachment_ids:
-        try:
-            parsed_uuids.append(uuid.UUID(str(raw_id).strip()))
-        except (ValueError, TypeError):
-            continue
-
-    if not parsed_uuids:
-        return "", []
-
-    stmt = (
-        select(ChatAttachment)
-        .where(
-            ChatAttachment.id.in_(parsed_uuids),
-            ChatAttachment.user_id == user_id,
-            ChatAttachment.status == "completed",
-        )
-        .order_by(ChatAttachment.created_at.asc())
-    )
-    rows = list(db.execute(stmt).scalars().all())
-    if not rows:
-        return "", []
-
-    blocks: List[str] = []
-    filenames: List[str] = []
-    total_chars = 0
-    for att in rows:
-        content = (att.content_text or "").strip()
-        if not content:
-            continue
-        remaining = MAX_TOTAL_ATTACHMENT_CHARS - total_chars
-        if remaining <= 0:
-            break
-        snippet = content[: min(MAX_SINGLE_ATTACHMENT_CHARS, remaining)]
-        blocks.append(f"--- {att.filename} ---\n{snippet}")
-        filenames.append(att.filename)
-        total_chars += len(snippet)
-
-    if not blocks:
-        return "", []
-
-    assembled = (
-        "=== 用户上传的附件内容 ===\n"
-        + "\n\n".join(blocks)
-        + "\n=== 附件内容结束 ==="
-    )
-    return assembled, filenames
 
 
 def assemble_chat_context(
@@ -106,10 +49,12 @@ def assemble_chat_context(
     attachment_ids: Optional[List[str]] = None,
     redis_cache: Optional[RedisCache] = None,
     memory_service: Optional[MemoryService] = None,
+    attachment_rag_service: Optional[AttachmentRAGService] = None,
 ) -> AssembledChatContext:
-    """组装脱离 DB 连接的纯数据上下文快照"""
+    """统一编排短期对话历史、长期记忆与会话级附件 RAG，组装脱离 DB 连接的纯数据快照"""
     cache = redis_cache or get_redis_cache()
     mem_svc = memory_service or get_memory_service()
+    att_rag_svc = attachment_rag_service or get_attachment_rag_service()
 
     session_uuid: Optional[uuid.UUID] = None
     history_messages: List[Dict[str, str]] = []
@@ -145,17 +90,24 @@ def assemble_chat_context(
     except Exception as exc:
         logger.warning("装配长期记忆失败，已平滑降级为空上下文: %s", exc)
 
-    attachment_context, attachment_filenames = _load_owned_attachments(
-        db=db,
-        user_id=user_id,
-        attachment_ids=attachment_ids,
-    )
+    att_result = AttachmentContextResult()
+    if attachment_ids:
+        try:
+            att_result = att_rag_svc.build_attachment_context(
+                db=db,
+                user_id=user_id,
+                attachment_ids=attachment_ids,
+                current_query=question,
+            )
+        except Exception as exc:
+            logger.warning("装配会话级附件上下文失败，已平滑降级为空附件上下文: %s", exc)
 
     return AssembledChatContext(
         session_uuid=session_uuid,
         history_messages=history_messages,
         memory_context=memory_context,
-        attachment_context=attachment_context,
-        attachment_filenames=attachment_filenames,
+        attachment_context=att_result.context_text,
+        attachment_filenames=att_result.filenames,
+        attachment_notices=att_result.notices,
         user_question_already_persisted=already_persisted,
     )

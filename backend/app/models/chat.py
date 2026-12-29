@@ -126,12 +126,56 @@ class ChatAttachment(Base, TimestampMixin):
     file_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     file_path: Mapped[str] = mapped_column(String(500), nullable=False)
     content_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # 关联关系
     session: Mapped["ChatSession"] = relationship("ChatSession", back_populates="attachments")
     message: Mapped[Optional["ChatMessage"]] = relationship("ChatMessage", back_populates="attachments")
+    chunks: Mapped[List["ChatAttachmentChunk"]] = relationship(
+        "ChatAttachmentChunk",
+        back_populates="attachment",
+        cascade="all, delete-orphan",
+        order_by="ChatAttachmentChunk.chunk_index.asc()",
+    )
+
+
+class ChatAttachmentChunk(Base):
+    """会话级临时附件切片持久化表 (`chat_attachment_chunks`)"""
+
+    __tablename__ = "chat_attachment_chunks"
+    __table_args__ = (
+        Index("idx_att_chunks_att_idx", "attachment_id", "chunk_index"),
+        Index("idx_att_chunks_user_att", "user_id", "attachment_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    attachment_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("chat_attachments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    # 关联关系
+    attachment: Mapped["ChatAttachment"] = relationship("ChatAttachment", back_populates="chunks")
 
 
 class LongTermMemory(Base):
