@@ -90,16 +90,33 @@ class Settings(BaseSettings):
 
     # ---- 文件存储与上传安全限制 ----
     upload_dir: str = str(BACKEND_ROOT / "storage" / "attachments")
+    knowledge_upload_dir: str = str(BACKEND_ROOT / "storage" / "knowledge")
     max_upload_size_mb: int = 20
 
+    # ---- RAG 分块与重排配置 ----
+    rag_chunk_size: int = 500
+    rag_chunk_overlap: int = 60
+    rerank_model: str = "gte-rerank"
+
     # ---- 搜索与外部工具 ----
+    sql_query_timeout_ms: int = 5000
+    web_search_cache_ttl: int = 1800
+    stock_cache_ttl: int = 60
     bocha_api_key: str = ""
     bocha_endpoint: str = "https://api.bochaai.com/v1/web-search"
     serper_api_key: str = ""
     juhe_stock_api_key: str = ""
     bid_app_code: str = ""
+    bid_base_url: str = "https://bid.81api.com"
+    bid_verify_ssl: bool = False
+    bidding_cache_ttl: int = 1800
     docmind_access_key_id: str = ""
     docmind_access_key_secret: str = ""
+
+    # ---- 资讯定时调度 ----
+    enable_scheduler: bool = True
+    scheduler_daily_hour: int = 12
+    scheduler_daily_minute: int = 0
 
     @property
     def sqlalchemy_database_url(self) -> str:

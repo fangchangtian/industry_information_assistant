@@ -13,7 +13,7 @@ from sqlalchemy import Boolean, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 #Base（继承自 DeclarativeBase）：把 User 注册为一张真正的数据库表，驱动 SQLAlchemy 的声明式元类去扫描所有字段。
-from app.core.database import Base
+from app.infra.database import Base
 #（普通 Python 类，没有继承 Base，也没有 __tablename__）：只负责贡献公共字段，自己不会单独在数据库里生成一张表。
 from app.models.base import TimestampMixin  
 

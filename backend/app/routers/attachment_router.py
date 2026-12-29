@@ -11,10 +11,10 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db, get_session_factory
+from app.infra.database import get_db, get_session_factory
 from app.core.deps import get_current_user_required
 from app.models.user import User
-from app.schemas.chat import AttachmentListResponse, AttachmentResponse
+from app.schemas.attachment import AttachmentListResponse, AttachmentResponse
 from app.services.attachment_service import (
     delete_owned_attachment,
     get_owned_attachment_or_404,

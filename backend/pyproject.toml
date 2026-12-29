@@ -1,0 +1,14 @@
+[project]
+name = "industry-information-assistant-rebuild"
+version = "2.0.0"
+description = "高并发高可用高功能性行业信息助手后端重构版"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 110
+target-version = "py313"

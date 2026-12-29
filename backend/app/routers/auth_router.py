@@ -16,9 +16,9 @@ from fastapi import APIRouter, Depends, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.infra.database import get_db
 from app.core.deps import get_current_token_payload, get_current_user_required
-from app.core.redis_client import RedisCache, get_redis_cache
+from app.infra.redis_client import RedisCache, get_redis_cache
 from app.core.security import TokenPayload, create_access_token, revoke_token
 from app.models.user import User
 from app.schemas.user import (

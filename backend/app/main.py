@@ -16,14 +16,25 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
-from app.core.database import check_db_health, ensure_isolated_database_exists, reset_db_engine
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import RequestTraceMiddleware, setup_logging
-from app.core.redis_client import get_redis_cache
+from app.infra.database import check_db_health, ensure_isolated_database_exists, reset_db_engine
+from app.infra.milvus_store import get_milvus_store
+from app.infra.redis_client import get_redis_cache
 from app.routers.attachment_router import router as attachment_router
 from app.routers.auth_router import router as auth_router
+from app.routers.chat_router import router as chat_router
+from app.routers.database_router import router as database_router
+from app.routers.document_router import router as document_router
+from app.routers.knowledge_router import router as knowledge_router
 from app.routers.memory_router import router as memory_router
+from app.routers.news_router import router as news_router
+from app.routers.research_router import router as research_router
+from app.routers.search_router import router as search_router
 from app.routers.session_router import router as session_router
+from app.services.database_service import seed_industry_database_if_empty
+from app.services.news_service import seed_news_and_bidding_if_empty
+from app.services.scheduler_service import get_scheduler_service
 
 logger = logging.getLogger("app.main")
 
@@ -38,16 +49,28 @@ async def lifespan(_: FastAPI):
     # 尝试自举隔离数据库（若本地 Docker 尚未启动，仅告警不阻断进程启动，方便通过 /health/ready 诊断）
     try:
         ensure_isolated_database_exists(settings)
-        logger.info("数据库就绪检查完成 (db=%s)", settings.postgres_db)
+        seed_info = seed_industry_database_if_empty()
+        news_seed_info = seed_news_and_bidding_if_empty()
+        logger.info(
+            "数据库就绪检查完成 (db=%s, industry_seed=%s, news_seed=%s)",
+            settings.postgres_db,
+            seed_info,
+            news_seed_info,
+        )
     except Exception as exc:
         logger.warning(
             "启动阶段未能连接 PostgreSQL (%s)，请确认 Docker 容器已启动并通过 /health/ready 检查状态",
             exc,
         )
 
+    scheduler = get_scheduler_service()
+    if settings.enable_scheduler:
+        scheduler.start()
+
     yield
 
-    logger.info("应用正在优雅关闭，释放数据库连接池...")
+    logger.info("应用正在优雅关闭，停止定时调度器并释放数据库连接池...")
+    await scheduler.astop()
     reset_db_engine(None)
 
 
@@ -81,9 +104,16 @@ def create_app() -> FastAPI:
 
     # ==================== 挂载业务路由 ====================
     application.include_router(auth_router)
+    application.include_router(chat_router)
     application.include_router(session_router)
     application.include_router(attachment_router)
     application.include_router(memory_router)
+    application.include_router(knowledge_router)
+    application.include_router(document_router)
+    application.include_router(database_router)
+    application.include_router(search_router)
+    application.include_router(research_router)
+    application.include_router(news_router)
 
     # ==================== 基础健康检查端点 ====================
     @application.get("/health", tags=["System"])
@@ -97,9 +127,10 @@ def create_app() -> FastAPI:
 
     @application.get("/health/ready", tags=["System"])
     async def readiness_probe() -> Dict[str, Any]:
-        """深度就绪探针 (Readiness Probe)：实时检测 PostgreSQL 与 Redis 连通性"""
+        """深度就绪探针 (Readiness Probe)：实时检测 PostgreSQL、Redis 与 Milvus 连通性"""
         db_ok, db_ms, db_msg = check_db_health()
         redis_ok, redis_ms, redis_msg = get_redis_cache().check_health()
+        milvus_ok, milvus_ms, milvus_msg = get_milvus_store().check_health()
 
         overall = "ok" if (db_ok and redis_ok) else "degraded"
         return {
@@ -117,6 +148,12 @@ def create_app() -> FastAPI:
                     "latency_ms": redis_ms,
                     "message": redis_msg,
                 },
+                "milvus": {
+                    "status": "up" if milvus_ok else "down",
+                    "collection_prefix": settings.milvus_collection_prefix,
+                    "latency_ms": milvus_ms,
+                    "message": milvus_msg,
+                },
             },
         }
 
@@ -132,3 +169,15 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    _settings = get_settings()
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=_settings.app_port,
+        reload=(_settings.app_env == "development"),
+    )

@@ -16,11 +16,11 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.infra.database import get_db
 from app.core.deps import get_current_user_required
-from app.core.redis_client import RedisCache, get_redis_cache
+from app.infra.redis_client import RedisCache, get_redis_cache
 from app.models.user import User
-from app.schemas.chat import (
+from app.schemas.session import (
     MessageCreate,
     MessageResponse,
     SessionCreate,

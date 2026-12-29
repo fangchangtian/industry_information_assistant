@@ -12,9 +12,9 @@ from fastapi import Depends
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.infra.database import get_db
 from app.core.exceptions import ForbiddenException, UnauthorizedException
-from app.core.redis_client import RedisCache, get_redis_cache
+from app.infra.redis_client import RedisCache, get_redis_cache
 from app.core.security import TokenPayload, decode_access_token, is_token_revoked
 from app.models.user import User
 from app.services.auth_service import get_user_by_id

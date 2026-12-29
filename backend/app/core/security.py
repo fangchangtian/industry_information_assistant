@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppException
-from app.core.redis_client import RedisCache, get_redis_cache
+from app.infra.redis_client import RedisCache, get_redis_cache
 
 
 class TokenPayload(BaseModel):

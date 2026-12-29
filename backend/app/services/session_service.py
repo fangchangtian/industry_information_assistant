@@ -14,11 +14,11 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import AppException, NotFoundException
-from app.core.redis_client import RedisCache, get_redis_cache
+from app.core.exceptions import NotFoundException
+from app.infra.redis_client import RedisCache, get_redis_cache
 from app.models.base import utc_now
 from app.models.chat import ChatMessage, ChatSession
-from app.schemas.chat import (
+from app.schemas.session import (
     MessageCreate,
     MessageResponse,
     SessionCreate,
@@ -26,16 +26,10 @@ from app.schemas.chat import (
     SessionUpdate,
     SessionWithMessagesResponse,
 )
+from app.utils.identifiers import parse_uuid_or_400
+from app.utils.text_utils import estimate_token_count
 
 RECENT_MESSAGES_CACHE_LIMIT = 20
-
-
-def parse_uuid_or_400(raw_id: str, label: str = "ID") -> uuid.UUID:
-    """安全解析 UUID 字符串，格式非法时统一抛出 400 业务异常"""
-    try:
-        return uuid.UUID(str(raw_id))
-    except (ValueError, TypeError):
-        raise AppException(f"无效的{label}格式", status_code=400, code="INVALID_UUID")
 
 
 def to_session_response(session: ChatSession, message_count: int = 0) -> SessionResponse:
@@ -244,15 +238,6 @@ def append_session_message(
     )
 
     return to_message_response(message)
-
-
-def estimate_token_count(text: str) -> int:
-    """轻量离线 Token 估算（无需联网下载 tiktoken 词表，中英文混合约 2~3 字符/token）"""
-    if not text:
-        return 0
-    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
-    non_ascii_chars = len(text) - ascii_chars
-    return max(1, (ascii_chars // 4) + int(non_ascii_chars / 1.8))
 
 
 def get_prompt_history(

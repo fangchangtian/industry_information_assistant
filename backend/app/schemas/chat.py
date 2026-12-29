@@ -1,149 +1,46 @@
-"""
-会话、消息、聊天附件与长期记忆 Pydantic v2 数据契约
+"""ReAct 智能对话与流式网关 Pydantic 契约（兼容前端 /chat/* 协议）"""
 
-严格对齐现有前端契约：
-- `frontend/src/api/session.ts` (Session, Message, SessionWithMessages, Attachment, AttachmentListResponse)
-- `frontend/src/api/memory.ts` (Memory, MemoryListResponse, MemorySearchResult)
-"""
+from typing import List, Optional
 
-from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
-
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, Field
 
 
-# ==================== 会话与消息契约 ====================
+class LegacySessionResponse(BaseModel):
+    """兼容前端 /chat/session 端点的会话响应（无顶层 status 字段）"""
 
-class SessionCreate(BaseModel):
-    """创建会话请求"""
-
-    title: Optional[str] = Field(default=None, max_length=255, description="会话标题")
-    session_type: Literal["chat", "deepsearch"] = Field(default="chat", description="会话类型")
-
-
-class SessionUpdate(BaseModel):
-    """更新会话标题请求"""
-
-    title: str = Field(..., min_length=1, max_length=255, description="新会话标题")
-
-    @field_validator("title")
-    @classmethod
-    def strip_title(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("会话标题不能为空")
-        return cleaned
+    session_id: str = Field(..., description="会话ID")
+    created_at: int = Field(..., description="创建时间戳（秒）")
+    updated_at: int = Field(..., description="更新时间戳（秒）")
+    message_count: int = Field(0, description="消息数量")
 
 
-class MessageCreate(BaseModel):
-    """新增消息请求"""
+class ChatRequest(BaseModel):
+    """普通/ReAct 流式对话请求"""
 
-    role: Literal["user", "assistant", "system"] = Field(..., description="发言角色")
-    content: str = Field(..., min_length=1, description="消息正文")
-    thinking: Optional[str] = Field(default=None, description="推理思考过程")
-    references_data: Optional[Dict[str, Any]] = Field(default=None, description="引用资料元数据")
-    image_results: Optional[List[Dict[str, Any]]] = Field(default=None, description="关联图片结果")
-
-
-class MessageResponse(BaseModel):
-    """单条消息响应"""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
-    session_id: str
-    role: str
-    content: str
-    thinking: Optional[str] = None
-    references_data: Optional[Dict[str, Any]] = None
-    image_results: Optional[List[Dict[str, Any]]] = None
-    created_at: datetime
+    session_id: Optional[str] = Field(None, description="会话ID（用于归属校验与上下文历史）")
+    question: str = Field(..., min_length=1, description="用户问题")
+    search_knowledge: bool = Field(True, description="是否允许检索本地知识库")
+    search_web: bool = Field(True, description="是否允许联网搜索")
+    kb_ids: Optional[List[str]] = Field(None, description="可选：限定允许检索的知识库ID白名单")
+    enable_react: bool = Field(True, description="是否启用 ReAct 多工具推理循环")
+    max_steps: int = Field(4, ge=1, le=8, description="ReAct 最大推理轮次")
+    persist_messages: bool = Field(
+        False,
+        description="是否在服务端自动将本轮问答落库（前端已自行调用 /sessions/{id}/messages，默认 False 防重复）",
+    )
 
 
-class SessionResponse(BaseModel):
-    """会话摘要响应"""
+class ChatWithAttachmentsRequest(ChatRequest):
+    """带附件的多模态上下文流式对话请求（/chat/completion/v3）"""
 
-    model_config = ConfigDict(from_attributes=True)
+    attachment_ids: Optional[List[str]] = Field(None, description="当前用户已上传并解析完成的附件ID列表")
 
-    id: str
+
+class ChatReferenceDocument(BaseModel):
+    """标准化引用来源条目（100% 兼容前端 reference 展示）"""
+
+    id: int
     title: str
-    session_type: str
-    created_at: datetime
-    updated_at: datetime
-    message_count: int = 0
-
-
-class SessionWithMessagesResponse(SessionResponse):
-    """带完整消息列表的会话详情响应"""
-
-    messages: List[MessageResponse] = Field(default_factory=list)
-
-
-# ==================== 聊天附件契约 ====================
-
-class AttachmentResponse(BaseModel):
-    """聊天附件响应"""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
-    session_id: str
-    message_id: Optional[str] = None
-    filename: str
-    file_type: str
-    file_size: int
-    status: str  # pending / processing / completed / failed
-    error_message: Optional[str] = None
-    created_at: datetime
-
-
-class AttachmentListResponse(BaseModel):
-    """会话附件列表响应"""
-
-    attachments: List[AttachmentResponse] = Field(default_factory=list)
-    total: int = 0
-
-
-# ==================== 长期记忆契约 ====================
-
-class MemoryResponse(BaseModel):
-    """单条长期记忆响应"""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
-    session_id: Optional[str] = None
-    summary: str
-    key_insights: Optional[Dict[str, Any]] = None
-    token_count: Optional[int] = None
-    created_at: datetime
-
-
-class MemoryListResponse(BaseModel):
-    """长期记忆分页列表响应"""
-
-    memories: List[MemoryResponse] = Field(default_factory=list)
-    total: int = 0
-
-
-class CreateMemoryRequest(BaseModel):
-    """从指定会话提炼长期记忆请求"""
-
-    session_id: str = Field(..., description="要总结的会话 UUID")
-
-
-class MemorySearchRequest(BaseModel):
-    """语义/关键词搜索长期记忆请求"""
-
-    query: str = Field(..., min_length=1, description="检索查询词")
-    top_k: int = Field(default=5, ge=1, le=20, description="最大召回条数")
-
-
-class MemorySearchResult(BaseModel):
-    """记忆检索结果项"""
-
-    id: str
-    session_id: Optional[str] = None
-    memory_type: str
+    link: str = ""
     content: str
-    score: float
+    source: str = Field(..., description="来源类型: knowledge / web / database / stock")

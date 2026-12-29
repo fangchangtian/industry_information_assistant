@@ -24,36 +24,39 @@ logger = logging.getLogger("app.database")
 class Base(DeclarativeBase):
     """SQLAlchemy 2.0 声明式 ORM 基类"""
 
-#可以为None为懒加载提供基础
+
+# 可以为 None 为懒加载提供基础
 _engine: Optional[Engine] = None
 _session_factory: Optional[sessionmaker[Session]] = None
 
-#负责如何常见引擎
+
+# 负责如何创建引擎
 def build_engine(settings: Optional[Settings] = None) -> Engine:
     """根据配置构建 SQLAlchemy Engine"""
-    cfg = settings or get_settings() #如果外部传入了配置对象，就使用外部配置，否则获取系统默认配置。
-    #postgresql+psycopg://user:password@localhost:5432/mydb，SQLAlchemy 根据这个 URL 判断应该使用哪种数据库方言和驱动程序。
-    url = cfg.sqlalchemy_database_url#获取数据库连接地址，包含数据库类型、驱动程序、认证信息以及服务器地址等信息
+    cfg = settings or get_settings()  # 如果外部传入了配置对象，就使用外部配置，否则获取系统默认配置。
+    # postgresql+psycopg2://user:password@localhost:5432/mydb，SQLAlchemy 根据这个 URL 判断应该使用哪种数据库方言和驱动程序。
+    url = cfg.sqlalchemy_database_url  # 获取数据库连接地址，包含数据库类型、驱动程序、认证信息以及服务器地址等信息
 
-    #判断当前配置使用的是否为 SQLite 数据库。
+    # 判断当前配置使用的是否为 SQLite 数据库。
     if url.startswith("sqlite"):
         return create_engine(
             url,
-            #接触限制，允许同一个数据库连接在不同线程中使用。
-            connect_args={"check_same_thread": False}, #解除 SQLite 的线程限制，connect_args 用于向底层数据库驱动传递连接参数。
+            # 解除限制，允许同一个数据库连接在不同线程中使用。
+            connect_args={"check_same_thread": False},  # 解除 SQLite 的线程限制，connect_args 用于向底层数据库驱动传递连接参数。
         )
 
-    #针对 PostgreSQL 创建 Engine
+    # 针对 PostgreSQL 创建 Engine
     return create_engine(
         url,
-        pool_size=cfg.db_pool_size, #连接池常驻容量，操作结束并释放连接后，连接被归还到连接池，而不是直接断开。
-        max_overflow=cfg.db_max_overflow,#额外连接容量,在常规连接全部被占用时，连接池最多可以额外创建 10 个连接
-        pool_pre_ping=True,#开启这个参数后，SQLAlchemy 在从连接池取出连接时，会先检查连接是否有效。
-        pool_recycle=cfg.db_pool_recycle,#表示当连接的存活时间超过规定时间，下次从连接池取出该连接时，将关闭旧连接并建立新连接。
-        connect_args={"connect_timeout": cfg.db_connect_timeout},#连接超时
+        pool_size=cfg.db_pool_size,  # 连接池常驻容量，操作结束并释放连接后，连接被归还到连接池，而不是直接断开。
+        max_overflow=cfg.db_max_overflow,  # 额外连接容量，在常规连接全部被占用时，连接池最多可以额外创建 max_overflow 个连接。
+        pool_pre_ping=True,  # 开启这个参数后，SQLAlchemy 在从连接池取出连接时，会先检查连接是否有效。
+        pool_recycle=cfg.db_pool_recycle,  # 表示当连接的存活时间超过规定时间，下次从连接池取出该连接时，将关闭旧连接并建立新连接。
+        connect_args={"connect_timeout": cfg.db_connect_timeout},  # 连接超时
     )
 
-#负责合适创建引擎
+
+# 负责何时创建引擎
 def get_engine() -> Engine:
     """懒加载获取全局数据库引擎"""
     global _engine
@@ -67,7 +70,7 @@ def get_session_factory() -> sessionmaker[Session]:
     global _session_factory
     if _session_factory is None:
         _session_factory = sessionmaker(
-            bind=get_engine(), #将 Session 工厂与数据库 Engine 绑定。
+            bind=get_engine(),  # 将 Session 工厂与数据库 Engine 绑定。
             autocommit=False,
             autoflush=False,
             expire_on_commit=False,
@@ -94,7 +97,10 @@ def ensure_isolated_database_exists(settings: Optional[Settings] = None) -> bool
     不存在则连接默认维护库自动创建，并开启 uuid-ossp 扩展。
     """
     cfg = settings or get_settings()
-    if cfg.sqlalchemy_database_url.startswith("sqlite"):
+    if (_engine is not None and str(_engine.url).startswith("sqlite")) or cfg.sqlalchemy_database_url.startswith("sqlite"):
+        import app.models  # noqa: F401
+
+        Base.metadata.create_all(bind=get_engine())
         return True
 
     db_name = cfg.postgres_db
@@ -119,7 +125,9 @@ def ensure_isolated_database_exists(settings: Optional[Settings] = None) -> bool
     finally:
         admin_engine.dispose()
 
-    # 确保目标库已启用 uuid-ossp 扩展并初始化已注册的 ORM 表
+    # 确保所有 ORM 模型已加载注册，并在目标库启用 uuid-ossp 扩展与建表
+    import app.models  # noqa: F401
+
     target_engine = get_engine()
     with target_engine.begin() as conn:
         conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))

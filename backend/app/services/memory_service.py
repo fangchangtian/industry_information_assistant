@@ -23,20 +23,18 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppException, NotFoundException
 from app.models.chat import ChatMessage, LongTermMemory
-from app.schemas.chat import (
+from app.schemas.memory import (
     MemoryListResponse,
     MemoryResponse,
     MemorySearchResult,
 )
-from app.services.session_service import (
-    estimate_token_count,
-    get_owned_session_or_404,
-    parse_uuid_or_400,
-)
+from app.services.session_service import get_owned_session_or_404
+from app.utils.identifiers import parse_uuid_or_400
+from app.utils.text_utils import estimate_token_count
 
 logger = logging.getLogger("app.memory")
 
-
+#把 SQLAlchemy ORM 模型 LongTermMemory 转换为接口层的 Pydantic 响应对象。
 def to_memory_response(mem: LongTermMemory) -> MemoryResponse:
     return MemoryResponse(
         id=str(mem.id),
@@ -179,13 +177,15 @@ class MemoryService:
         except Exception as exc:
             logger.warning("记忆向量化调用降级: %s", exc)
             return None
-
+        
+    #将已经提取出来的结构化长期记忆，拆分成多个记忆片段，调用 Embedding 模型将其转换成向量，最后写入 Milvus，
+    #采用的是 PostgreSQL 主存储 + Milvus 向量检索的设计。按照代码注释，Milvus 写入失败不会影响已经完成的 PostgreSQL 记忆存储。
     def _try_sync_to_milvus(
         self,
-        memory_id: str,
+        memory_id: str, #	PostgreSQL 中长期记忆记录的 ID
         user_id: uuid.UUID,
         session_id: uuid.UUID,
-        summary_data: Dict[str, Any],
+        summary_data: Dict[str, Any], #	已经提取好的结构化记忆
     ) -> List[str]:
         """尝试将记忆切片同步写入隔离的 Milvus 集合（Milvus 未启动时静默返回空列表）"""
         if not _is_usable_api_key(self.settings.dashscope_api_key):
@@ -193,7 +193,7 @@ class MemoryService:
 
         try:
             from pymilvus import Collection, CollectionSchema, DataType, FieldSchema, connections, utility
-
+            #懒加载
             connections.connect(
                 alias="default",
                 host=self.settings.milvus_host,
@@ -201,6 +201,7 @@ class MemoryService:
                 timeout=2.0,
             )
 
+            #判断“表”是否存在
             if not utility.has_collection(self.collection_name):
                 fields = [
                     FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=64),
@@ -215,12 +216,16 @@ class MemoryService:
                 col = Collection(name=self.collection_name, schema=schema)
                 col.create_index(
                     field_name="vector",
+                    #IVF_FLAT 会先把相似的向量聚成一堆堆“簇（分桶）”，加快查找速度。
+                    #params: {"nlist": 128}：代表把整个向量空间划分成 128 个聚类桶（相当于把书分成 128 个章节目录）。
                     index_params={"metric_type": "COSINE", "index_type": "IVF_FLAT", "params": {"nlist": 128}},
                 )
             else:
+                #拿着这份图纸在 Milvus 里真正把表创建出来。
                 col = Collection(self.collection_name)
 
-            entries: List[tuple[str, str, str]] = []
+            #入库前的数据加工与组装
+            entries: List[tuple[str, str, str]] = [] #summary_data，将拆解成待向量化的三元组列表 entries
             if summary_data.get("summary"):
                 entries.append((f"{memory_id}_summary", "summary", str(summary_data["summary"])))
             for idx, item in enumerate(summary_data.get("key_insights") or []):
@@ -230,6 +235,7 @@ class MemoryService:
             if topics:
                 entries.append((f"{memory_id}_topics", "topics", "用户关注的主题: " + ", ".join(map(str, topics))))
 
+            #把前面拆好的纯文本切片（entries），逐条调大模型接口翻译成“数字向量”
             docs = []
             for doc_id, mem_type, text_val in entries:
                 vec = self._generate_embedding(text_val)
@@ -274,11 +280,13 @@ class MemoryService:
         session_id: str,
     ) -> MemoryResponse:
         """从指定会话提炼并持久化长期记忆"""
+        #去数据库里查出指定的聊天会话对象，同时一次性完成“格式校验 + 存在性检查 + 归属权防越权校验”，任何一项不过关就直接中断报错
         session = get_owned_session_or_404(db, session_id, user_id)
+        #使用 SQLAlchemy 2.0 语法构造了一条查询语句
         msg_stmt = (
-            select(ChatMessage)
-            .where(ChatMessage.session_id == session.id)
-            .order_by(ChatMessage.created_at.asc())
+            select(ChatMessage) #查哪张表
+            .where(ChatMessage.session_id == session.id) #过滤条件
+            .order_by(ChatMessage.created_at.asc()) #按发送时间“从早到晚”排好序
         )
         messages = list(db.execute(msg_stmt).scalars().all())
         if not messages:
@@ -337,6 +345,7 @@ class MemoryService:
             total=total,
         )
 
+    #安全设计模式的“记忆版安全门卫”——刚才那个负责守卫“聊天会话”，而这个函数专门守卫“单条长期记忆（LongTermMemory）”。
     def get_owned_memory_or_404(self, db: Session, memory_id: str, user_id: uuid.UUID) -> LongTermMemory:
         mem_uuid = parse_uuid_or_400(memory_id, "记忆ID")
         stmt = select(LongTermMemory).where(
@@ -346,23 +355,32 @@ class MemoryService:
         mem = db.execute(stmt).scalar_one_or_none()
         if mem is None:
             raise NotFoundException("记忆不存在")
+        #返回的是一个 LongTermMemory 类的实例是数据库 ORM 对象，不是直接返回前端用的 MemoryResponse
+        #只有它身上有 milvus_ids 内部账本，MemoryResponse 为了整洁和隐藏底层细节，删掉了 milvus_ids 字段
+        #delete_memory 必须读取 mem.milvus_ids 才知道要去 Milvus 里清理哪些向量。
         return mem
 
     def delete_memory(self, db: Session, memory_id: str, user_id: uuid.UUID) -> None:
         """删除长期记忆（同步尝试清理 Milvus 向量）"""
         mem = self.get_owned_memory_or_404(db, memory_id, user_id)
+        #如果只在类初始化 __init__ 时连一次，会失去“运行期动态自愈”的能力：
+        #启动 FastAPI 后端时，运维忘了开 Milvus 容器
+        #等 Milvus 一启动，下一次请求进来执行 connections.connect(...) 时立刻就能自动连上并缓存住长连接，无需重启 FastAPI 后端，
         if mem.milvus_ids:
             try:
                 from pymilvus import Collection, connections, utility
-
+                # 表面上每次都调用了这行代码，但在 pymilvus 底层，
+                # 它并不会每次重新建立网络连接，而是直接复用已有的 gRPC 长连接（幂等操作）
                 connections.connect(
-                    alias="default",
+                    alias="default", #alias="default" 的底层连接缓存机制（不会重复握手）
                     host=self.settings.milvus_host,
                     port=str(self.settings.milvus_port),
                     timeout=2.0,
                 )
                 if utility.has_collection(self.collection_name):
                     col = Collection(self.collection_name)
+                    #检查整个 ID 字符串，从头到尾只能由“字母、数字、下划线 _、连字符 -”组成
+                    #锁死了注入可能
                     safe_ids = [i for i in mem.milvus_ids if re.fullmatch(r"[A-Za-z0-9_-]+", str(i))]
                     if safe_ids:
                         quoted = ", ".join(f'"{i}"' for i in safe_ids)
@@ -397,7 +415,7 @@ class MemoryService:
             hits_list = col.search(
                 data=[query_vec],
                 anns_field="vector",
-                param={"metric_type": "COSINE", "params": {"nprobe": 10}},
+                param={"metric_type": "COSINE", "params": {"nprobe": 10}}, #意思就是搜索时只挑最接近的 10 个桶进去比对，速度直接提升十倍以上
                 limit=top_k,
                 expr=expr,
                 output_fields=["id", "session_id", "memory_type", "content"],
