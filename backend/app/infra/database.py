@@ -96,13 +96,10 @@ def ensure_isolated_database_exists(settings: Optional[Settings] = None) -> bool
     若使用的是 PostgreSQL，自动检查目标隔离库（如 industry_assistant_rebuild）是否存在，
     不存在则连接默认维护库自动创建，并开启 uuid-ossp 扩展。
     """
-    from app.infra.message_schema import upgrade_message_schema
-
     cfg = settings or get_settings()
     if (_engine is not None and str(_engine.url).startswith("sqlite")) or cfg.sqlalchemy_database_url.startswith("sqlite"):
         import app.models  # noqa: F401
 
-        upgrade_message_schema(get_engine())
         Base.metadata.create_all(bind=get_engine())
         return True
 
@@ -134,7 +131,6 @@ def ensure_isolated_database_exists(settings: Optional[Settings] = None) -> bool
     target_engine = get_engine()
     with target_engine.begin() as conn:
         conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
-    upgrade_message_schema(target_engine)
     Base.metadata.create_all(bind=target_engine)
     return True
 

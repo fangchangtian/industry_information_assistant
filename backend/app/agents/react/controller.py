@@ -21,7 +21,6 @@ import uuid
 from openai import AsyncOpenAI
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.context.message_builder import build_messages
 from app.agents.prompts import build_react_system_prompt, build_synthesis_system_prompt
 from app.agents.react.context import AssembledChatContext
 from app.agents.tools import (
@@ -452,7 +451,10 @@ class ReActChatController:
             attachment_context=assembled_ctx.attachment_context,
             enabled_tools=enabled_tools,
         )
-        observations = []
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        messages.extend(assembled_ctx.history_messages)
+        messages.append({"role": "user", "content": request.question})
+
         openai_tools = self.tool_registry.get_openai_tools(enabled_tools) if enabled_tools else []
         session_id_str = str(assembled_ctx.session_uuid) if assembled_ctx.session_uuid else None
         finished = False
@@ -460,10 +462,7 @@ class ReActChatController:
         for step in range(1, request.max_steps + 1):
             kwargs: Dict[str, Any] = {
                 "model": self.settings.default_llm_model,
-                "messages": build_messages(
-                    sys_prompt, assembled_ctx, request.question, self.settings.chat_input_budget,
-                    openai_tools, observations,
-                ),
+                "messages": messages,
                 "temperature": 0.2,
             }
             if openai_tools:
@@ -525,7 +524,7 @@ class ReActChatController:
                 ]
             )
 
-            observations.append(
+            messages.append(
                 {
                     "role": "assistant",
                     "content": assistant_msg.content or "",
@@ -538,7 +537,7 @@ class ReActChatController:
                 status_icon = "成功" if res.success else "失败"
                 obs_preview = res.summary or res.error or ""
                 yield emit_thinking(f"[观察:{fn_name}] {status_icon}（{res.latency_ms:.0f}ms）{obs_preview}\n")
-                observations.append(
+                messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc_id,
@@ -557,9 +556,11 @@ class ReActChatController:
                 attachment_context=assembled_ctx.attachment_context,
                 references_text=refs_text,
             )
-            synth_messages = build_messages(
-                synth_prompt, assembled_ctx, request.question, self.settings.chat_input_budget
-            )
+            synth_messages = [
+                {"role": "system", "content": synth_prompt},
+                *assembled_ctx.history_messages,
+                {"role": "user", "content": request.question},
+            ]
             stream = await client.chat.completions.create(
                 model=self.settings.default_llm_model,
                 messages=synth_messages,
