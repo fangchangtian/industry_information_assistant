@@ -15,6 +15,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.repositories.conversation_state_repository import allocate_seq
+from app.tasks.compression_task import schedule_compression
 from app.core.exceptions import NotFoundException
 from app.infra.embedding_client import is_usable_dashscope_key
 from app.infra.milvus_store import MilvusVectorStore, get_milvus_store
@@ -30,7 +32,6 @@ from app.schemas.session import (
     SessionWithMessagesResponse,
 )
 from app.utils.identifiers import parse_uuid_or_400
-from app.utils.text_utils import estimate_token_count
 
 RECENT_MESSAGES_CACHE_LIMIT = 20
 
@@ -120,7 +121,7 @@ def get_session_detail(db: Session, session_id: str, user_id: uuid.UUID) -> Sess
     msg_stmt = (
         select(ChatMessage)
         .where(ChatMessage.session_id == session.id)
-        .order_by(ChatMessage.created_at.asc())
+        .order_by(ChatMessage.message_seq.asc())
     )
     messages = list(db.execute(msg_stmt).scalars().all())
     return SessionWithMessagesResponse(
@@ -200,7 +201,7 @@ def list_session_messages(
     stmt = (
         select(ChatMessage)
         .where(ChatMessage.session_id == session.id)
-        .order_by(ChatMessage.created_at.asc())
+        .order_by(ChatMessage.message_seq.asc())
         .offset(offset)
         .limit(limit)
     )
@@ -224,6 +225,7 @@ def append_session_message(
     session = get_owned_session_or_404(db, session_id, user_id)
 
     message = ChatMessage(
+        message_seq=allocate_seq(db, session.id),
         session_id=session.id,
         role=data.role,
         content=data.content,
@@ -246,10 +248,12 @@ def append_session_message(
     redis_cache = cache or get_redis_cache()
     redis_cache.push_bounded_list(
         f"session:recent:{session.id}",
-        {"role": message.role, "content": message.content},
+        {"seq": message.message_seq, "role": message.role, "content": message.content},
         max_length=RECENT_MESSAGES_CACHE_LIMIT,
     )
 
+    if message.role == "assistant":
+        schedule_compression(db.get_bind(), session.id, get_settings())
     return to_message_response(message)
 
 
@@ -260,35 +264,12 @@ def get_prompt_history(
     max_turns: int = RECENT_MESSAGES_CACHE_LIMIT,
     cache: Optional[RedisCache] = None,
 ) -> List[Dict[str, str]]:
-    """
-    获取供大模型 Prompt 使用的最近历史消息（优先走 Redis 短期滑窗，未命中自动回源 PG），
-    并按 token_budget 从近到远裁剪，保证不撑爆模型上下文窗口。
-    """
-    redis_cache = cache or get_redis_cache()
-    cached_newest_first = redis_cache.get_list(f"session:recent:{session_id}", 0, max_turns - 1)
+    """兼容旧调用，仅返回未摘要的近期原文。完整模型输入由 message_builder 构造。"""
+    from app.context.token_budget import fit_history
+    from app.repositories.conversation_state_repository import load_state
 
-    if cached_newest_first:
-        # Redis lpush 头插存储，因此索引 0 是最新消息
-        candidates_newest_first = cached_newest_first
-    else:
-        stmt = (
-            select(ChatMessage)
-            .where(ChatMessage.session_id == session_id)
-            .order_by(ChatMessage.created_at.desc())
-            .limit(max_turns)
-        )
-        rows = db.execute(stmt).scalars().all()
-        candidates_newest_first = [{"role": r.role, "content": r.content} for r in rows]
-
-    selected_chronological: List[Dict[str, str]] = []
-    used_tokens = 0
-    for item in candidates_newest_first:
-        content = item.get("content", "")
-        cost = estimate_token_count(content)
-        if selected_chronological and (used_tokens + cost > token_budget):
-            break
-        selected_chronological.append({"role": item["role"], "content": content})
-        used_tokens += cost
-
-    selected_chronological.reverse()
-    return selected_chronological
+    state = load_state(db, session_id, cache or get_redis_cache(), recent_budget=token_budget)
+    recent = state.messages[-max_turns:] if max_turns > 0 else []
+    if recent and recent[0].role == "assistant" and len(recent) < len(state.messages):
+        recent = recent[1:]
+    return fit_history([m.prompt() for m in recent], token_budget)

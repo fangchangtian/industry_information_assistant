@@ -286,7 +286,7 @@ class MemoryService:
         msg_stmt = (
             select(ChatMessage) #查哪张表
             .where(ChatMessage.session_id == session.id) #过滤条件
-            .order_by(ChatMessage.created_at.asc()) #按发送时间“从早到晚”排好序
+            .order_by(ChatMessage.message_seq.asc()) #按发送时间“从早到晚”排好序
         )
         messages = list(db.execute(msg_stmt).scalars().all())
         if not messages:

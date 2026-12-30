@@ -7,6 +7,7 @@ from app.models.chat import (
     ChatSession,
     LongTermMemory,
 )
+from app.models.conversation_state import ConversationRecord
 from app.models.industry_data import CompanyData, IndustryStats, PolicyData
 from app.models.knowledge import Document, DocumentChunk, KnowledgeBase
 from app.models.news import BiddingInfo, IndustryNews, NewsCollectionTask
@@ -14,6 +15,7 @@ from app.models.research import ResearchCheckpoint
 from app.models.user import User
 
 __all__ = [
+    "ConversationRecord",
     "User",
     "ChatSession",
     "ChatMessage",

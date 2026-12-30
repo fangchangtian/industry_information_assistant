@@ -83,6 +83,14 @@ class Settings(BaseSettings):
     # ---- LLM & Embedding ----
     dashscope_api_key: str = ""
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    history_compress_threshold: int = Field(4000, gt=0)
+    history_retain_target: int = Field(2000, gt=0)
+    summary_max_tokens: int = Field(800, gt=0)
+    min_retain_turns: int = Field(2, ge=1)
+    summary_max_retries: int = Field(2, ge=0, le=5)
+    # 模型输入预算，部署时扣除输出预留和估算误差后配置
+    chat_input_budget: int = Field(24000, gt=0)
+
     default_llm_model: str = "qwen-plus"
     reasoning_llm_model: str = "deepseek-v4"
     embedding_model: str = "text-embedding-v3"

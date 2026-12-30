@@ -58,7 +58,7 @@ class ChatSession(Base, TimestampMixin):
         #如果一条消息从会话列表里被踢出来了（比如你在 Python 里写了 my_session.messages.remove(bad_msg)），这条消息就成了没有爹妈的“孤儿”。
         #因为 session_id 不允许为空，加上 delete-orphan 后，SQLAlchemy 会直接把这条孤儿消息从数据库里删掉，而不是报错。
         cascade="all, delete-orphan",
-        order_by="ChatMessage.created_at.asc()",
+        order_by="ChatMessage.message_seq.asc()",
     )
     attachments: Mapped[List["ChatAttachment"]] = relationship(
         "ChatAttachment",
@@ -76,6 +76,7 @@ class ChatMessage(Base):
 
     __tablename__ = "chat_messages"
     __table_args__ = (
+        Index("uq_chat_messages_seq", "session_id", "message_seq", unique=True),
         Index("idx_chat_messages_session_created", "session_id", "created_at"),
     )
 
@@ -86,6 +87,7 @@ class ChatMessage(Base):
         nullable=False,
         index=True,
     )
+    message_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False)  # user / assistant / system
     content: Mapped[str] = mapped_column(Text, nullable=False)
     thinking: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
